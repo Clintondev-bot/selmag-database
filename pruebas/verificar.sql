@@ -59,3 +59,27 @@ BEGIN
     RAISE NOTICE 'OK: SKU duplicado rechazado';
   END;
 END $$;
+
+-- 6. Migración 002: cuentas, roles y estados de pedido
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_name = 'clientes' AND column_name = 'password_hash') THEN
+    RAISE EXCEPTION 'Falta la columna clientes.password_hash (¿se aplicó la migración 002?)';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM clientes WHERE email = 'admin@selmag.pe' AND rol = 'ADMIN') THEN
+    RAISE EXCEPTION 'Falta el usuario administrador';
+  END IF;
+  IF EXISTS (SELECT 1 FROM categorias c WHERE NOT EXISTS (SELECT 1 FROM productos p WHERE p.categoria_id = c.id)) THEN
+    RAISE EXCEPTION 'Hay categorías sin productos';
+  END IF;
+
+  BEGIN
+    INSERT INTO clientes (nombre, email, rol) VALUES ('Prueba', 'rol@prueba.pe', 'VENDEDOR');
+    RAISE EXCEPTION 'La base aceptó un rol inválido';
+  EXCEPTION WHEN check_violation THEN
+    RAISE NOTICE 'OK: rol inválido rechazado';
+  END;
+
+  RAISE NOTICE 'OK: migración 002 aplicada (cuentas, roles y estados)';
+END $$;

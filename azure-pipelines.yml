@@ -2,10 +2,11 @@
 #
 # Se ejecuta en el agente autohospedado de vm-selmag (pool "selmag-vm").
 #
-#   Etapa 1  Validar: crea un PostgreSQL 16 vacío, carga init.sql y ejecuta
-#            pruebas/verificar.sql (tablas, datos y restricciones).
-#   Etapa 2  Publicar: copia init.sql a /opt/selmag/database, desde donde lo
-#            usa el contenedor selmag-db.
+#   Etapa 1  Validar: crea un PostgreSQL 16 vacío, carga init.sql, aplica las
+#            migraciones (dos veces, para comprobar que se pueden repetir) y
+#            ejecuta pruebas/verificar.sql (tablas, datos y restricciones).
+#   Etapa 2  Publicar: copia init.sql y migraciones/ a /opt/selmag/database y
+#            aplica las migraciones a la base de producción (sin borrar datos).
 #
 # Importante: PostgreSQL solo ejecuta init.sql cuando el volumen pgdata está
 # vacío (primera instalación). La base de producción NO se borra al publicar.
@@ -51,6 +52,19 @@ stages:
             displayName: Cargar init.sql en PostgreSQL temporal
 
           - script: |
+              set -e
+              for f in "$(Build.SourcesDirectory)"/migraciones/*.sql; do
+                echo "== Aplicando $(basename "$f") =="
+                docker exec -i $(dbPrueba) psql -q -U selmag_app -d selmag -v ON_ERROR_STOP=1 < "$f"
+              done
+              echo "== Segunda pasada: las migraciones deben poder repetirse sin error =="
+              for f in "$(Build.SourcesDirectory)"/migraciones/*.sql; do
+                docker exec -i $(dbPrueba) psql -q -U selmag_app -d selmag -v ON_ERROR_STOP=1 < "$f" 2>/dev/null
+              done
+              echo "Migraciones OK"
+            displayName: Aplicar migraciones (dos veces)
+
+          - script: |
               docker exec -i $(dbPrueba) psql -U selmag_app -d selmag -v ON_ERROR_STOP=1 \
                 < "$(Build.SourcesDirectory)/pruebas/verificar.sql"
             displayName: Ejecutar pruebas/verificar.sql
@@ -74,8 +88,20 @@ stages:
                 - checkout: self
                 - script: |
                     set -e
-                    mkdir -p /opt/selmag/database
+                    mkdir -p /opt/selmag/database/migraciones
                     cp "$(Build.SourcesDirectory)/init.sql" /opt/selmag/database/init.sql
+                    cp "$(Build.SourcesDirectory)"/migraciones/*.sql /opt/selmag/database/migraciones/
                     docker exec selmag-db pg_isready -U selmag_app -d selmag
-                    echo "init.sql publicado. Base de producción en línea."
-                  displayName: Copiar init.sql y comprobar selmag-db
+                    echo "init.sql y migraciones publicados."
+                  displayName: Copiar init.sql y migraciones
+
+                - script: |
+                    set -e
+                    set -a; . /opt/selmag/.env; set +a
+                    for f in /opt/selmag/database/migraciones/*.sql; do
+                      echo "== Aplicando $(basename "$f") en producción =="
+                      docker exec -i selmag-db psql -q -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 < "$f"
+                    done
+                    docker exec selmag-db psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tc \
+                      "SELECT 'Productos: ' || COUNT(*) FROM productos UNION ALL SELECT 'Usuarios: ' || COUNT(*) FROM clientes"
+                  displayName: Aplicar migraciones en producción (sin borrar datos)
