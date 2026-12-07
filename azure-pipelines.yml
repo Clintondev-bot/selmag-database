@@ -1,0 +1,81 @@
+# Pipeline de la CAPA DE DATOS (PostgreSQL 16) de SELMAG
+#
+# Se ejecuta en el agente autohospedado de vm-selmag (pool "selmag-vm").
+#
+#   Etapa 1  Validar: crea un PostgreSQL 16 vacío, carga init.sql y ejecuta
+#            pruebas/verificar.sql (tablas, datos y restricciones).
+#   Etapa 2  Publicar: copia init.sql a /opt/selmag/database, desde donde lo
+#            usa el contenedor selmag-db.
+#
+# Importante: PostgreSQL solo ejecuta init.sql cuando el volumen pgdata está
+# vacío (primera instalación). La base de producción NO se borra al publicar.
+
+trigger:
+  branches:
+    include: [main]
+
+pr:
+  branches:
+    include: [main]
+
+pool:
+  name: selmag-vm
+
+variables:
+  dbPrueba: selmag-db-valida-$(Build.BuildId)
+
+stages:
+  - stage: Validar
+    displayName: Validar el script de base de datos
+    jobs:
+      - job: validar
+        steps:
+          - checkout: self
+          - script: |
+              set -e
+              docker run -d --name $(dbPrueba) \
+                -e POSTGRES_DB=selmag -e POSTGRES_USER=selmag_app -e POSTGRES_PASSWORD=prueba \
+                -v "$(Build.SourcesDirectory)/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro" \
+                postgres:16-alpine
+              for i in $(seq 1 30); do
+                if docker exec $(dbPrueba) pg_isready -h 127.0.0.1 -U selmag_app -d selmag >/dev/null 2>&1; then
+                  echo "PostgreSQL listo e init.sql cargado"; exit 0
+                fi
+                # Si init.sql tiene un error de sintaxis, el contenedor se detiene
+                if [ "$(docker inspect -f '{{.State.Running}}' $(dbPrueba))" != "true" ]; then
+                  docker logs $(dbPrueba); echo "init.sql falló"; exit 1
+                fi
+                sleep 2
+              done
+              docker logs $(dbPrueba); exit 1
+            displayName: Cargar init.sql en PostgreSQL temporal
+
+          - script: |
+              docker exec -i $(dbPrueba) psql -U selmag_app -d selmag -v ON_ERROR_STOP=1 \
+                < "$(Build.SourcesDirectory)/pruebas/verificar.sql"
+            displayName: Ejecutar pruebas/verificar.sql
+
+          - script: docker rm -f $(dbPrueba) || true
+            displayName: Limpiar contenedor de prueba
+            condition: always()
+
+  - stage: Publicar
+    displayName: Publicar en vm-selmag
+    dependsOn: Validar
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: produccion
+        displayName: Publicar init.sql
+        environment: produccion
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                - script: |
+                    set -e
+                    mkdir -p /opt/selmag/database
+                    cp "$(Build.SourcesDirectory)/init.sql" /opt/selmag/database/init.sql
+                    docker exec selmag-db pg_isready -U selmag_app -d selmag
+                    echo "init.sql publicado. Base de producción en línea."
+                  displayName: Copiar init.sql y comprobar selmag-db
