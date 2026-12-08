@@ -32,3 +32,7 @@ Usuario administrador inicial (migración 002): `admin@selmag.pe` / `Admin2026!`
 PostgreSQL ejecuta `init.sql` solo cuando el volumen `pgdata` está vacío (primera instalación), así que publicar nunca borra los datos de producción.
 
 Este mismo `init.sql` lo usa el pipeline de `selmag-backend` para sus pruebas de integración.
+
+## Imagen Docker
+
+`Dockerfile` genera la imagen `selmagclinton.azurecr.io/selmag-database`: PostgreSQL 16 con `init.sql` (solo se ejecuta con el disco vacío) y las migraciones. El pipeline la sube a Azure Container Registry y Kubernetes la descarga desde ahí.

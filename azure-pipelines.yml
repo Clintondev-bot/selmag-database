@@ -5,8 +5,9 @@
 #   Etapa 1  Validar: crea un PostgreSQL 16 vacío, carga init.sql, aplica las
 #            migraciones (dos veces, para comprobar que se pueden repetir) y
 #            ejecuta pruebas/verificar.sql (tablas, datos y restricciones).
-#   Etapa 2  Publicar: copia init.sql y migraciones/ a /opt/selmag/database y
-#            las aplica en el pod de PostgreSQL de Kubernetes (sin borrar datos).
+#   Etapa 2  Publicar: construye la imagen selmag-database (PostgreSQL 16 + init.sql),
+#            la sube a Azure Container Registry, actualiza el pod de Kubernetes
+#            y aplica las migraciones (sin borrar datos).
 #
 # Importante: PostgreSQL solo ejecuta init.sql cuando el volumen pgdata está
 # vacío (primera instalación). La base de producción NO se borra al publicar.
@@ -23,6 +24,8 @@ pool:
   name: selmag-vm
 
 variables:
+  acr: selmagclinton.azurecr.io      # Azure Container Registry
+  imagen: selmag-database
   dbPrueba: selmag-db-valida-$(Build.BuildId)
 
 stages:
@@ -96,8 +99,23 @@ stages:
 
                 - script: |
                     set -e
+                    cd "$(Build.SourcesDirectory)"
+                    # Imagen PostgreSQL 16 + init.sql, guardada en Azure Container Registry
+                    docker build -t $(acr)/$(imagen):$(Build.BuildId) -t $(acr)/$(imagen):latest .
+                    set -a; . /opt/selmag/.env; set +a
+                    echo "$ACR_CLAVE" | docker login $(acr) -u "$ACR_USUARIO" --password-stdin
+                    docker push $(acr)/$(imagen):$(Build.BuildId)
+                    docker push $(acr)/$(imagen):latest
+                  displayName: Construir y subir la imagen selmag-database a ACR
+
+                - script: |
+                    set -e
                     export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-                    kubectl -n selmag rollout status deployment/db --timeout=120s
+                    cd /opt/selmag
+                    # Actualiza el pod de PostgreSQL a la imagen nueva (los datos siguen en el disco pgdata)
+                    sed "s/__TAG__/$(Build.BuildId)/g" k8s/10-postgres.yaml | kubectl apply -f -
+                    kubectl -n selmag rollout status deployment/db --timeout=180s
+                    sed -i '/^DATABASE_TAG=/d' .env && echo "DATABASE_TAG=$(Build.BuildId)" >> .env
                     for f in /opt/selmag/database/migraciones/*.sql; do
                       echo "== Aplicando $(basename "$f") en producción =="
                       kubectl -n selmag exec -i deploy/db -- \
